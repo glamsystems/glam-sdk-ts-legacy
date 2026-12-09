@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "package": "@glamsystems/glam-sdk",
+  "version": "1.4.1",
+  "source": {
+    "repository": "glamsystems/glam",
+    "commit": "732df327c6d702bf69ce94b9fcb8b8ddcc7ecf66"
+  },
+  "notes": "### Bug Fixes\n\n* **deps:** update packages with known security advisories ([#1815](https://github.com/glamsystems/glam/issues/1815)) ([c44dde3](https://github.com/glamsystems/glam/commit/c44dde3aab6b53f212eaa4c177f35f9a6719879b))\n* **sdk:** declare ws@8.23.1 as a runtime dependency ([#1819](https://github.com/glamsystems/glam/issues/1819)) ([966f0e9](https://github.com/glamsystems/glam/commit/966f0e9906a22d96b703e818015676df585cfe49))"
+}
