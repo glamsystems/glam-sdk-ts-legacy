@@ -19,6 +19,34 @@ releases contain fixes. Breaking changes are identified in the release notes.
 Pin an exact SDK version and read those notes before upgrading. A range such
 as `^1.1.2` can accept a breaking minor release.
 
+## Upgrading to 1.4.1
+
+`1.4.1` declares `ws` `8.23.1` as a direct runtime dependency to address
+[GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr)
+(`ws` `< 8.23.0` on `8.x`, `< 7.5.14` on `7.x`).
+
+In an npm application that depends only on `@glamsystems/glam-sdk` in this
+dependency chain, upgrading from `1.4.0` updates the hoisted `ws` package to
+`8.23.1` for both `@solana/rpc-subscriptions-channel-websocket` and
+`rpc-websockets`.
+
+In an application with an existing `package-lock.json` that already depended on
+`@solana/web3.js` before adopting the SDK (or upgraded from a pre-Kit release
+such as `1.1.0`), `node_modules/ws` can already hold `ws` `7.x` from `jayson`,
+leaving nested `8.x` copies under `rpc-websockets` or
+`@solana/rpc-subscriptions` (and `jayson`'s `7.x` copy) on older patch releases
+after installing `1.4.1`. After upgrading, run `npm dedupe` and verify the
+resolved `ws` versions across every transport:
+
+```bash
+npm dedupe
+npm ls ws
+```
+
+Every `8.x` resolution under `@solana/rpc-subscriptions-channel-websocket` and
+`rpc-websockets` should report `8.23.1` or later (`>= 8.23.0`), and any `7.x`
+resolution under `jayson` should report `7.5.14` or later.
+
 ## Upgrading from 1.3.0
 
 ### The protocol name `CCTP` resolves by deployment
