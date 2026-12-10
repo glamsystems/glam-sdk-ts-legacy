@@ -138,21 +138,26 @@ the scope's registry over `--registry`, and the token exchange goes to that
 registry, so the command sets both.
 
 The publish job treats only a registry HTTP 404 as absence. It publishes a
-missing version once, then waits until the registry shows that exact version
-with a signature and SLSA provenance. A failed publish command is settled by
-that identity check, never by a second publish. An existing version is
-accepted only when its name, version, source repository, `gitHead` and tarball
-integrity match. An older missing version is never published over npm
-`latest`.
+missing version once, then polls the registry version endpoint every 15 seconds
+within a 20-minute elapsed deadline (capping each request timeout to the
+remaining window and stopping before sleeping past the deadline, retrying 404s,
+transient `5xx`/`429`, and network errors while npm asynchronously processes
+the tarball) until the registry shows
+that exact version with a signature and SLSA provenance. A failed publish
+command is settled by that identity check, never by a second publish. An
+existing version is accepted only when its name, version, source repository,
+`gitHead` and tarball integrity match. An older missing version is never
+published over npm `latest`.
 
-The verify job installs the published version with `--ignore-scripts` into a
-temporary directory with fresh caches and retries. It requires the installed
-tarball's integrity to equal the reported one, loads the package with
-`require`, and runs `npm audit signatures`. The finish job runs no npm. It
-checks the registry identity, signature and provenance through `fetch` and
-requires npm `latest` to be this version or newer. It then creates the public
-GitHub Release with the job's token. Its notes are the approved notes followed
-by the identity comment:
+The verify job polls within a 20-minute elapsed deadline for the published
+version, then installs it with `--ignore-scripts` into a temporary directory
+with fresh caches and retries. It requires the installed tarball's integrity to
+equal the reported one, loads the package with `require`, and runs
+`npm audit signatures`. The finish job runs no npm. It checks the registry
+identity, signature and provenance through `fetch` (within a 5-minute elapsed
+deadline) and requires npm `latest` to be this version or newer. It then creates
+the public GitHub Release with the job's token. Its notes are the approved notes
+followed by the identity comment:
 
 ```text
 <!-- sdk-release: PRIVATE_COMMIT_SHA PUBLIC_COMMIT_SHA -->

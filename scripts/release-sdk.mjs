@@ -46,7 +46,20 @@ const EXPECTED_FILES = [
   "target/idl/glam_protocol.json",
   "target/types/glam_protocol.ts",
 ];
+// npm processes a tarball publish asynchronously and can take over 8 minutes
+// before the version endpoint serves it, so publish/verify poll up to an
+// elapsed 20-minute deadline (within each job's 30-minute timeout, leaving
+// room for install retries in verify).
+export const REQUEST_TIMEOUT_MS = 20_000;
+export const WAIT_INTERVAL = 15_000;
+export const WAIT_TIMEOUT_MS = 20 * 60_000;
+export const WAIT_ATTEMPTS = 80;
+// The finish job runs after verify already confirmed visibility and has a
+// 15-minute job timeout, so it bounds registry polling to 5 minutes.
+export const FINISH_WAIT_TIMEOUT_MS = 5 * 60_000;
+export const FINISH_WAIT_ATTEMPTS = 20;
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const monotonicNow = () => performance.now();
 
 export function validateRelease({
   marker,
@@ -103,12 +116,19 @@ export class HttpError extends Error {
   }
 }
 
-export async function registryVersion(version, fetcher = fetch) {
-  const response = await fetcher(
+export async function registryVersion(version, fetcher = fetch, options = {}) {
+  const fetchImpl = typeof fetcher === "function" ? fetcher : fetch;
+  const { timeoutMs = REQUEST_TIMEOUT_MS } =
+    typeof fetcher === "function" ? options : (fetcher ?? {});
+  const requestTimeoutMs = Math.max(
+    1,
+    Math.min(REQUEST_TIMEOUT_MS, Math.floor(timeoutMs)),
+  );
+  const response = await fetchImpl(
     `${REGISTRY}/${encodeURIComponent(PACKAGE)}/${encodeURIComponent(version)}`,
     {
       headers: { accept: "application/json", "cache-control": "no-cache" },
-      signal: AbortSignal.timeout(20_000),
+      signal: AbortSignal.timeout(requestTimeoutMs),
     },
   );
   if (response.status === 404) return null;
@@ -154,13 +174,28 @@ export async function waitForPackage({
   integrity,
   lookup,
   delay = sleep,
-  attempts = 20,
+  now = monotonicNow,
+  attempts = WAIT_ATTEMPTS,
+  interval = WAIT_INTERVAL,
+  timeoutMs = WAIT_TIMEOUT_MS,
+  log = console.error,
 }) {
+  const start = now();
+  const deadline = start + timeoutMs;
   let lastError;
+  let tried = 0;
   for (let attempt = 1; attempt <= attempts; attempt++) {
+    const remainingMs = Math.floor(deadline - now());
+    if (attempt > 1 && remainingMs <= 0) break;
+    const requestTimeoutMs = Math.max(
+      1,
+      Math.min(REQUEST_TIMEOUT_MS, remainingMs),
+    );
+    tried = attempt;
     let metadata;
     try {
-      metadata = await lookup(release.version);
+      metadata = await lookup(release.version, { timeoutMs: requestTimeoutMs });
+      lastError = undefined;
     } catch (error) {
       // Authentication and other client errors require intervention, not retries.
       if (error.status && error.status < 500 && error.status !== 429)
@@ -172,11 +207,26 @@ export async function waitForPackage({
       assertPackageIdentity(metadata, release, integrity);
       return metadata;
     }
-    if (attempt < attempts) await delay(15_000);
+    if (attempt >= attempts) break;
+    // Stop once sleeping the poll interval would leave less than 1 ms for another lookup.
+    if (Math.floor(deadline - now() - interval) <= 0) break;
+    if (attempt === 1 || attempt % 4 === 0) {
+      const reason = lastError
+        ? `last error: ${lastError.message}`
+        : "not visible on npm yet";
+      log(
+        `Waiting for ${PACKAGE}@${release.version} (${reason}). Attempt ${attempt} of ${attempts}, retrying in ${Math.round(interval / 1000)} seconds.`,
+      );
+    }
+    await delay(interval);
   }
-  throw new Error("Published SDK did not become visible on npm", {
-    cause: lastError,
-  });
+  const elapsedMs = Math.max(now() - start, (tried - 1) * interval);
+  throw new Error(
+    `Published SDK did not become visible on npm after ${tried} attempts over ${Math.round(elapsedMs / 60_000)} minutes`,
+    {
+      cause: lastError,
+    },
+  );
 }
 
 // npm records these on the registry and requires both for this package.
@@ -197,7 +247,11 @@ export async function publishRelease({
   latest = () => registryVersion("latest"),
   publish,
   delay = sleep,
-  attempts = 20,
+  now = monotonicNow,
+  attempts = WAIT_ATTEMPTS,
+  interval = WAIT_INTERVAL,
+  timeoutMs = WAIT_TIMEOUT_MS,
+  log = console.error,
 }) {
   // Only a real registry 404 permits publication. A failed lookup does not.
   const existing = await lookup(release.version);
@@ -228,7 +282,11 @@ export async function publishRelease({
     integrity,
     lookup,
     delay,
+    now,
     attempts,
+    interval,
+    timeoutMs,
+    log,
   });
   assertSignedAndAttested(metadata);
   return metadata;
@@ -241,14 +299,22 @@ export async function verifyRelease({
   lookup = registryVersion,
   verify,
   delay = sleep,
-  attempts = 20,
+  now = monotonicNow,
+  attempts = WAIT_ATTEMPTS,
+  interval = WAIT_INTERVAL,
+  timeoutMs = WAIT_TIMEOUT_MS,
+  log = console.error,
 }) {
   const metadata = await waitForPackage({
     release,
     integrity,
     lookup,
     delay,
+    now,
     attempts,
+    interval,
+    timeoutMs,
+    log,
   });
   await verify(metadata);
 }
@@ -261,14 +327,22 @@ export async function finishRelease({
   latest = () => registryVersion("latest"),
   finalize,
   delay = sleep,
-  attempts = 20,
+  now = monotonicNow,
+  attempts = FINISH_WAIT_ATTEMPTS,
+  interval = WAIT_INTERVAL,
+  timeoutMs = FINISH_WAIT_TIMEOUT_MS,
+  log = console.error,
 }) {
   const metadata = await waitForPackage({
     release,
     integrity,
     lookup,
     delay,
+    now,
     attempts,
+    interval,
+    timeoutMs,
+    log,
   });
   assertSignedAndAttested(metadata);
   const currentLatest = await latest();

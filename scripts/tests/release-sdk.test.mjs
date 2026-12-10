@@ -17,8 +17,14 @@ import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import {
+  FINISH_WAIT_ATTEMPTS,
+  FINISH_WAIT_TIMEOUT_MS,
   PACKAGE,
   REPOSITORY,
+  REQUEST_TIMEOUT_MS,
+  WAIT_ATTEMPTS,
+  WAIT_INTERVAL,
+  WAIT_TIMEOUT_MS,
   HttpError,
   NPM_CLI,
   NPM_ROOT,
@@ -38,6 +44,7 @@ import {
   tarballName,
   validateRelease,
   verifyRelease,
+  waitForPackage,
 } from "../release-sdk.mjs";
 
 const commit = "a".repeat(40);
@@ -249,6 +256,7 @@ function scenario(overrides = {}) {
     delay: async () => {
       calls.push("delay");
     },
+    log: () => {},
     attempts: 3,
     ...overrides,
   };
@@ -350,6 +358,265 @@ test("exhausted publication visibility does not finalize", async () => {
   const { calls, options } = scenario({ lookup: async () => null });
   await assert.rejects(runJobs(options), /did not become visible/);
   assert.deepEqual(calls, ["publish", "delay", "delay"]);
+});
+
+test("default visibility polling waits 20 minutes in publish/verify and 5 minutes in finish, logging once per minute", async () => {
+  assert.equal(REQUEST_TIMEOUT_MS, 20_000);
+  assert.equal(WAIT_ATTEMPTS, 80);
+  assert.equal(WAIT_INTERVAL, 15_000);
+  assert.equal(WAIT_TIMEOUT_MS, 20 * 60_000);
+  assert.equal(FINISH_WAIT_ATTEMPTS, 20);
+  assert.equal(FINISH_WAIT_TIMEOUT_MS, 5 * 60_000);
+
+  let publishLookups = 0;
+  const publishDelays = [];
+  const logs = [];
+  await assert.rejects(
+    verifyRelease({
+      release,
+      integrity,
+      lookup: async () => {
+        publishLookups++;
+        return null;
+      },
+      verify: async () => assert.fail("must not verify"),
+      delay: async (ms) => publishDelays.push(ms),
+      log: (line) => logs.push(line),
+    }),
+    /did not become visible on npm after 80 attempts over 20 minutes/,
+  );
+  assert.equal(publishLookups, WAIT_ATTEMPTS);
+  assert.equal(publishDelays.length, WAIT_ATTEMPTS - 1);
+  assert.ok(publishDelays.every((ms) => ms === WAIT_INTERVAL));
+  // Attempt 1 plus every 4th attempt before the final attempt (4, 8, ..., 76).
+  assert.equal(logs.length, 20);
+  assert.match(logs[0], /not visible on npm yet.*Attempt 1 of 80/);
+  assert.match(logs[19], /Attempt 76 of 80/);
+
+  let finishLookups = 0;
+  await assert.rejects(
+    finishRelease({
+      release,
+      integrity,
+      lookup: async () => {
+        finishLookups++;
+        return null;
+      },
+      latest: async () => metadata,
+      finalize: async () => assert.fail("must not finalize"),
+      delay: async () => {},
+      log: () => {},
+    }),
+    /did not become visible on npm after 20 attempts over 5 minutes/,
+  );
+  assert.equal(finishLookups, FINISH_WAIT_ATTEMPTS);
+
+  // Non-429 client errors fail immediately without retrying.
+  await assert.rejects(
+    waitForPackage({
+      release,
+      integrity,
+      lookup: async () => {
+        throw new HttpError(403, "Forbidden");
+      },
+      delay: async () => assert.fail("client errors must not wait"),
+      log: () => {},
+    }),
+    /Forbidden/,
+  );
+});
+
+test("visibility polling enforces the elapsed-time deadline across slow 404s and request timeouts", async () => {
+  // Respects a smaller (including fractional) per-request timeoutMs option via AbortSignal.timeout.
+  await assert.rejects(
+    registryVersion(
+      "1.2.0",
+      (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init.signal.addEventListener("abort", () =>
+            reject(init.signal.reason),
+          );
+        }),
+      { timeoutMs: 25.9 },
+    ),
+    (error) => error.name === "TimeoutError",
+  );
+
+  // Publish job with 8-second slow 404 responses stops at the 20-minute
+  // deadline and caps the final fetch to the 4 seconds remaining.
+  let clock = 0;
+  const seenTimeouts = [];
+  let initialRead = true;
+  await assert.rejects(
+    publishRelease({
+      release,
+      integrity,
+      now: () => clock,
+      lookup: async (_version, options) => {
+        if (initialRead) {
+          initialRead = false;
+          return null;
+        }
+        const { timeoutMs } = options;
+        seenTimeouts.push(timeoutMs);
+        assert.ok(timeoutMs >= 1 && timeoutMs <= REQUEST_TIMEOUT_MS);
+        assert.ok(timeoutMs <= WAIT_TIMEOUT_MS - clock);
+        if (timeoutMs < 8_000) {
+          clock += timeoutMs;
+          throw new DOMException(
+            "The operation was aborted due to timeout",
+            "TimeoutError",
+          );
+        }
+        clock += 8_000;
+        return null;
+      },
+      latest: async () => ({ version: "1.1.2" }),
+      publish: async () => {},
+      delay: async (ms) => {
+        assert.ok(ms <= WAIT_INTERVAL && ms < WAIT_TIMEOUT_MS - clock);
+        clock += ms;
+      },
+      log: () => {},
+    }),
+    /did not become visible on npm after 53 attempts over 20 minutes/,
+  );
+  assert.equal(clock, WAIT_TIMEOUT_MS);
+  assert.equal(seenTimeouts.at(-1), 4_000);
+
+  // Verify job with full 20-second request timeouts stops at 20 minutes
+  // (35 attempts) and caps the final fetch to 10 seconds.
+  clock = 0;
+  const timeoutCaps = [];
+  await assert.rejects(
+    verifyRelease({
+      release,
+      integrity,
+      now: () => clock,
+      lookup: async (_version, { timeoutMs }) => {
+        timeoutCaps.push(timeoutMs);
+        clock += timeoutMs;
+        throw new DOMException(
+          "The operation was aborted due to timeout",
+          "TimeoutError",
+        );
+      },
+      verify: async () => assert.fail("must not verify"),
+      delay: async (ms) => {
+        clock += ms;
+      },
+      log: () => {},
+    }),
+    /did not become visible on npm after 35 attempts over 20 minutes/,
+  );
+  assert.equal(clock, WAIT_TIMEOUT_MS);
+  assert.equal(timeoutCaps.at(-1), 10_000);
+
+  // Finish job with 8-second slow 404s stops at the 5-minute deadline (14 attempts)
+  // and caps the final fetch to the 1 second remaining.
+  clock = 0;
+  const finishTimeouts = [];
+  await assert.rejects(
+    finishRelease({
+      release,
+      integrity,
+      now: () => clock,
+      lookup: async (_version, { timeoutMs }) => {
+        finishTimeouts.push(timeoutMs);
+        assert.ok(timeoutMs <= FINISH_WAIT_TIMEOUT_MS - clock);
+        clock += Math.min(8_000, timeoutMs);
+        return null;
+      },
+      latest: async () => metadata,
+      finalize: async () => assert.fail("must not finalize"),
+      delay: async (ms) => {
+        assert.ok(ms < FINISH_WAIT_TIMEOUT_MS - clock);
+        clock += ms;
+      },
+      log: () => {},
+    }),
+    /did not become visible on npm after 14 attempts over 5 minutes/,
+  );
+  assert.equal(finishTimeouts.length, 14);
+  assert.equal(finishTimeouts.at(-1), 1_000);
+  assert.equal(clock, FINISH_WAIT_TIMEOUT_MS);
+
+  // Fractional monotonic timestamps floor request timeouts to whole milliseconds
+  // and stop when sleeping would leave less than 1 ms for another lookup.
+  clock = 100.25;
+  const fractionalTimeouts = [];
+  let fractionalDelays = 0;
+  await assert.rejects(
+    verifyRelease({
+      release,
+      integrity,
+      timeoutMs: 35_000,
+      now: () => clock,
+      lookup: async (_version, { timeoutMs }) => {
+        assert.ok(Number.isInteger(timeoutMs));
+        fractionalTimeouts.push(timeoutMs);
+        clock += fractionalTimeouts.length === 1 ? 15_999.25 : 4_000.1;
+        return null;
+      },
+      verify: async () => assert.fail("must not verify"),
+      delay: async (ms) => {
+        fractionalDelays++;
+        clock += ms;
+      },
+      log: () => {},
+    }),
+    /did not become visible on npm after 2 attempts/,
+  );
+  assert.deepEqual(fractionalTimeouts, [20_000, 4_000]);
+  assert.equal(fractionalDelays, 1);
+
+  // When 15_000.4 ms remain after a lookup, sleeping 15_000 ms would leave < 1 ms, so stop immediately.
+  clock = 50.1;
+  let subMsLookups = 0;
+  await assert.rejects(
+    verifyRelease({
+      release,
+      integrity,
+      timeoutMs: 20_000,
+      now: () => clock,
+      lookup: async () => {
+        subMsLookups++;
+        clock += 4_999.6;
+        return null;
+      },
+      verify: async () => assert.fail("must not verify"),
+      delay: async () => assert.fail("must not sleep for < 1 ms remaining"),
+      log: () => {},
+    }),
+    /did not become visible on npm after 1 attempts/,
+  );
+  assert.equal(subMsLookups, 1);
+
+  // Default clock is monotonic (performance.now) and ignores wall-clock Date.now() jumps.
+  const realDateNow = Date.now;
+  let jumps = 0;
+  Date.now = () => realDateNow() + ++jumps * 60 * 60_000;
+  try {
+    let calls = 0;
+    let verified;
+    await verifyRelease({
+      release,
+      integrity,
+      lookup: async (_version, { timeoutMs }) => {
+        assert.ok(Number.isInteger(timeoutMs));
+        return ++calls === 2 ? metadata : null;
+      },
+      verify: async (found) => {
+        verified = found;
+      },
+      delay: async () => {},
+      log: () => {},
+    });
+    assert.equal(verified, metadata);
+    assert.equal(calls, 2);
+  } finally {
+    Date.now = realDateNow;
+  }
 });
 
 test("missing provenance cannot complete a release", async () => {
@@ -1610,11 +1877,22 @@ test("the verify mode installs the published version without scripts, checks its
   assert.equal(result.status, 0, result.stderr);
   const npm = records(checkout, "npm");
   assert.equal(npm.length, 2, npm.join("\n"));
-  assert.match(
-    npm[0],
-    /^install --ignore-scripts --no-audit --no-fund --prefer-online --registry=https:\/\/registry\.npmjs\.org --cache=\S+ @glamsystems\/glam-sdk@1\.2\.0$/,
+  const installPrefix =
+    "install --ignore-scripts --no-audit --no-fund --prefer-online --registry=https://registry.npmjs.org --cache=";
+  const installSuffix = ` ${PACKAGE}@${release.version}`;
+  assert.ok(
+    npm[0].startsWith(installPrefix) && npm[0].endsWith(installSuffix),
+    `unexpected install command: ${npm[0]}`,
   );
-  assert.match(npm[1], /^audit signatures /);
+  const installCache = npm[0].slice(
+    installPrefix.length,
+    npm[0].length - installSuffix.length,
+  );
+  assert.match(installCache, /\/glam-sdk-verify-[^/]+\/cache-1$/);
+  assert.equal(
+    npm[1],
+    `audit signatures --prefer-online --cache=${installCache} --registry=https://registry.npmjs.org`,
+  );
   assert.ok(
     !records(checkout, "requests").some((line) =>
       line.includes("api.github.com"),
