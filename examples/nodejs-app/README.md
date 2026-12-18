@@ -2,6 +2,8 @@
 
 A command-line interface for interacting with GLAM vaults using the GLAM SDK. This CLI provides essential vault operations including creation, deposits, transfers, and integration management.
 
+If you use Node 26, install 26.15.1 or later before running the example. Earlier releases on that line lack the [JSON parser security fix](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability), even though the published SDK accepts them.
+
 ## Prerequisites
 
 - Node.js `^24.22.3 || ^26.13.1`, the range the pinned `@glamsystems/glam-sdk` requires.
