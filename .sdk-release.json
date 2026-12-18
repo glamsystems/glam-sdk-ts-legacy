@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "package": "@glamsystems/glam-sdk",
+  "version": "1.4.2",
+  "source": {
+    "repository": "glamsystems/glam",
+    "commit": "cc55331009c18b02b96aff4c8bb82b77f62b9fce"
+  },
+  "notes": "### Bug Fixes\n\n* **runtime:** require Node 26.15.1 for the JSON parser fix ([#1831](https://github.com/glamsystems/glam/issues/1831)) ([98bd96f](https://github.com/glamsystems/glam/commit/98bd96ffa30c98e7f0e21c934dccf07407482f45))"
+}
